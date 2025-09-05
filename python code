@@ -1,0 +1,265 @@
+import csv
+import bcrypt
+import os
+import argparse
+from dataclasses import dataclass, asdict
+from datetime import datetime, timedelta
+
+# ==================
+# Dataclasses
+# ==================
+@dataclass
+class Book:
+    ISBN: str
+    Title: str
+    Author: str
+    CopiesTotal: int
+    CopiesAvailable: int
+
+@dataclass
+class Member:
+    MemberID: str
+    Name: str
+    PasswordHash: str
+    Email: str
+    JoinDate: str
+
+@dataclass
+class Loan:
+    LoanID: str
+    MemberID: str
+    ISBN: str
+    IssueDate: str
+    DueDate: str
+    ReturnDate: str
+
+# ==================
+# File Helpers
+# ==================
+def read_csv(file, cls):
+    items = []
+    if not os.path.exists(file):
+        return items
+    with open(file, newline='', encoding='utf-8') as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            items.append(cls(**row))
+    return items
+
+def write_csv(file, items, cls):
+    with open(file, 'w', newline='', encoding='utf-8') as f:
+        writer = csv.DictWriter(f, fieldnames=cls.__dataclass_fields__.keys())
+        writer.writeheader()
+        for item in items:
+            writer.writerow(asdict(item))
+
+# ==================
+# Auth Helpers
+# ==================
+def hash_password(password: str) -> str:
+    return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+
+def check_password(password: str, hashed: str) -> bool:
+    return bcrypt.checkpw(password.encode(), hashed.encode())
+
+# ==================
+# Library System
+# ==================
+class LibrarySystem:
+    def __init__(self, data_folder="data"):
+        self.data_folder = data_folder
+        os.makedirs(data_folder, exist_ok=True)
+        self.books_file = os.path.join(data_folder, "books.csv")
+        self.members_file = os.path.join(data_folder, "members.csv")
+        self.loans_file = os.path.join(data_folder, "loans.csv")
+        self.books = read_csv(self.books_file, Book)
+        self.members = read_csv(self.members_file, Member)
+        self.loans = read_csv(self.loans_file, Loan)
+        self.logged_in = None  # (role, MemberID)
+
+    def save_all(self):
+        write_csv(self.books_file, self.books, Book)
+        write_csv(self.members_file, self.members, Member)
+        write_csv(self.loans_file, self.loans, Loan)
+
+    # ------------------
+    # Auth
+    # ------------------
+    def login(self):
+        role = input("Login as (librarian/member): ").strip().lower()
+        if role not in ["librarian", "member"]:
+            print("Invalid role.")
+            return False
+        user_id = input("Enter Member ID (or 'admin' for librarian): ").strip()
+        password = input("Enter password: ").strip()
+        if role == "librarian":
+            if user_id == "admin" and password == "admin":
+                self.logged_in = ("librarian", "admin")
+                return True
+            else:
+                print("Invalid librarian credentials.")
+                return False
+        else:
+            for m in self.members:
+                if m.MemberID == user_id and check_password(password, m.PasswordHash):
+                    self.logged_in = ("member", m.MemberID)
+                    return True
+            print("Invalid member login.")
+            return False
+
+    def logout(self):
+        self.logged_in = None
+
+    # ------------------
+    # Librarian Actions
+    # ------------------
+    def add_book(self):
+        isbn = input("ISBN: ").strip()
+        if any(b.ISBN == isbn for b in self.books):
+            print("Book already exists.")
+            return
+        title = input("Title: ")
+        author = input("Author: ")
+        copies = int(input("Total copies: "))
+        book = Book(isbn, title, author, copies, copies)
+        self.books.append(book)
+        self.save_all()
+        print("Book added.")
+
+    def remove_book(self):
+        isbn = input("ISBN to remove: ").strip()
+        self.books = [b for b in self.books if b.ISBN != isbn]
+        self.save_all()
+        print("Book removed.")
+
+    def register_member(self):
+        mid = input("Member ID: ").strip()
+        if any(m.MemberID == mid for m in self.members):
+            print("Duplicate Member ID.")
+            return
+        name = input("Name: ")
+        email = input("Email: ")
+        password = input("Password: ")
+        member = Member(mid, name, hash_password(password), email, datetime.today().strftime("%Y-%m-%d"))
+        self.members.append(member)
+        self.save_all()
+        print("Member registered.")
+
+    def issue_book(self):
+        isbn = input("ISBN to issue: ").strip()
+        mid = input("Member ID: ").strip()
+        book = next((b for b in self.books if b.ISBN == isbn), None)
+        if not book:
+            print("Invalid ISBN.")
+            return
+        if book.CopiesAvailable <= 0:
+            print("No copies available.")
+            return
+        loan_id = str(len(self.loans) + 1)
+        issue_date = datetime.today()
+        due_date = issue_date + timedelta(days=14)
+        loan = Loan(loan_id, mid, isbn, issue_date.strftime("%Y-%m-%d"), due_date.strftime("%Y-%m-%d"), "")
+        self.loans.append(loan)
+        book.CopiesAvailable -= 1
+        self.save_all()
+        print(f"✔ Book issued. Due on {due_date.strftime('%d-%b-%Y')}.")
+
+    def return_book(self):
+        loan_id = input("Loan ID to return: ").strip()
+        loan = next((l for l in self.loans if l.LoanID == loan_id and not l.ReturnDate), None)
+        if not loan:
+            print("Loan not found or already returned.")
+            return
+        loan.ReturnDate = datetime.today().strftime("%Y-%m-%d")
+        book = next((b for b in self.books if b.ISBN == loan.ISBN), None)
+        if book:
+            book.CopiesAvailable += 1
+        self.save_all()
+        print("Book returned.")
+
+    def view_overdue(self):
+        today = datetime.today().strftime("%Y-%m-%d")
+        overdue = [l for l in self.loans if not l.ReturnDate and l.DueDate < today]
+        print("=== Overdue Loans ===")
+        for l in overdue:
+            print(f"Loan {l.LoanID} | Member {l.MemberID} | Book {l.ISBN} | Due {l.DueDate}")
+
+    # ------------------
+    # Member Actions
+    # ------------------
+    def search_catalogue(self):
+        keyword = input("Search keyword: ").lower()
+        results = [b for b in self.books if keyword in b.Title.lower() or keyword in b.Author.lower()]
+        for b in results:
+            print(f"{b.ISBN} | {b.Title} by {b.Author} | {b.CopiesAvailable}/{b.CopiesTotal} available")
+
+    def borrow_book(self):
+        isbn = input("ISBN to borrow: ").strip()
+        book = next((b for b in self.books if b.ISBN == isbn), None)
+        if not book or book.CopiesAvailable <= 0:
+            print("Book not available.")
+            return
+        mid = self.logged_in[1]
+        loan_id = str(len(self.loans) + 1)
+        issue_date = datetime.today()
+        due_date = issue_date + timedelta(days=14)
+        loan = Loan(loan_id, mid, isbn, issue_date.strftime("%Y-%m-%d"), due_date.strftime("%Y-%m-%d"), "")
+        self.loans.append(loan)
+        book.CopiesAvailable -= 1
+        self.save_all()
+        print(f"Book borrowed! Due on {due_date.strftime('%d-%b-%Y')}.")
+
+    def my_loans(self):
+        mid = self.logged_in[1]
+        my_loans = [l for l in self.loans if l.MemberID == mid]
+        for l in my_loans:
+            status = "Returned" if l.ReturnDate else "Borrowed"
+            print(f"Loan {l.LoanID} | Book {l.ISBN} | Due {l.DueDate} | {status}")
+
+    # ------------------
+    # Menus
+    # ------------------
+    def librarian_menu(self):
+        while True:
+            print("\n=== Librarian Dashboard ===")
+            print("1. Add Book\n2. Remove Book\n3. Register Member\n4. Issue Book\n5. Return Book\n6. Overdue List\n7. Logout")
+            choice = input("Choice: ")
+            if choice == '1': self.add_book()
+            elif choice == '2': self.remove_book()
+            elif choice == '3': self.register_member()
+            elif choice == '4': self.issue_book()
+            elif choice == '5': self.return_book()
+            elif choice == '6': self.view_overdue()
+            elif choice == '7': break
+
+    def member_menu(self):
+        while True:
+            print("\n=== Member Dashboard ===")
+            print("1. Search Catalogue\n2. Borrow Book\n3. My Loans\n4. Logout")
+            choice = input("Choice: ")
+            if choice == '1': self.search_catalogue()
+            elif choice == '2': self.borrow_book()
+            elif choice == '3': self.my_loans()
+            elif choice == '4': break
+
+    def run(self):
+        while True:
+            if not self.login():
+                continue
+            role, _ = self.logged_in
+            if role == "librarian":
+                self.librarian_menu()
+            else:
+                self.member_menu()
+            self.logout()
+
+# ==================
+# Entry Point
+# ==================
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data", default="data", help="Folder for CSV files")
+    args = parser.parse_args()
+
+    system = LibrarySystem(args.data)
+    system.run()
